@@ -146,7 +146,14 @@ def test_forecast_flags() -> None:
     assert iv.forecast_flags(nan, nan, 0, False) == ("no_onset",)
     assert iv.forecast_flags(nan, nan, 0, True) == ("no_fit",)
     assert iv.forecast_flags(12.0, 15.0, 5, True) == ()
-    assert iv.forecast_flags(-3.0, nan, 5, True) == ("past",)
+    assert iv.forecast_flags(-3.0, nan, 5, True, span=13.0) == ("past",)
+    # more than one filter span behind: expired (blocking)
+    assert iv.forecast_flags(-20.0, nan, 5, True, span=13.0) == ("past", "expired")
+    # windows no longer accelerating: stalled (blocking)
+    assert iv.forecast_flags(4.0, 5.0, 5, True, n_accel=3, n_windows=5) == ("stalled",)
+    assert iv.forecast_flags(4.0, 5.0, 5, True, n_accel=4, n_windows=5) == ()
+    # half the windows beyond the horizon: far
+    assert iv.forecast_flags(4.0, 5.0, 2, True, n_far=3) == ("far",)
     assert iv.forecast_flags(20.0, 15.0, 1, True) == ("few_windows", "rising")
     # windows 70 d apart around a 5-day forecast, filters spanning 13 d
     assert iv.forecast_flags(5.0, 9.0, 5, True, width=70.0, span=13.0) == ("scattered",)
@@ -256,7 +263,7 @@ def test_velocity_step_is_flagged() -> None:
         forced = iv.forecast(t, d, DAILY, onset=300)
         clean = sum(forced.state(i) in ("forecast", "provisional") for i in rows)
         assert clean <= 8, seed
-        assert forced.state(-1) in ("reached", "not_usable"), seed
+        assert forced.record(-1)["valid"] is False, seed
 
 
 def test_record_is_json_ready() -> None:
@@ -369,8 +376,11 @@ def test_agrees_with_the_port_of_the_r_tool() -> None:
         for k, n in enumerate(DAILY.velocity):
             ref = np.asarray(forced.table[f"tof_{n}"], dtype=float)
             ref = np.where(ref - t > fixed.horizon, np.nan, ref)
+            ref[: theirs.ooa_index + DAILY.smooth] = np.nan  # first m rows: none
             np.testing.assert_allclose(fixed.tof[:, k], ref, equal_nan=True, rtol=1e-7)
-        near = fixed.n_far == 0
+        near = (fixed.n_far == 0) & (
+            np.arange(t.size) >= theirs.ooa_index + DAILY.smooth
+        )
         np.testing.assert_allclose(
             fixed.ttf_low[near],
             np.asarray(forced.table["fw_low"], dtype=float)[near],
@@ -400,7 +410,7 @@ def test_far_forecasts_are_dropped_not_shown() -> None:
 
 def test_past_is_a_state_not_a_rejection() -> None:
     nan = float("nan")
-    flags = iv.forecast_flags(-1.0, -0.5, 5, True)
+    flags = iv.forecast_flags(-1.0, -0.5, 5, True, span=13.0)
     assert flags == ("past",)
     assert not iv.BLOCKING_FLAGS.intersection(flags)
     assert iv.forecast_flags(nan, nan, 0, True, n_far=3) == ("far",)

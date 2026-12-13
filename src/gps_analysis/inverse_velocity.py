@@ -78,6 +78,8 @@ FLAG_FEW_WINDOWS = "few_windows"
 FLAG_SCATTERED = "scattered"
 FLAG_UNCONFIRMED = "unconfirmed"
 FLAG_FAR = "far"
+FLAG_STALLED = "stalled"
+FLAG_EXPIRED = "expired"
 
 #: flags that make a row's number meaningless. ``past`` (the forecast time is
 #: reached: the method's normal end state, the paper's forecasts are −1 ± 4 d
@@ -91,6 +93,8 @@ BLOCKING_FLAGS = frozenset(
         FLAG_FEW_WINDOWS,
         FLAG_RISING,
         FLAG_SCATTERED,
+        FLAG_STALLED,
+        FLAG_EXPIRED,
     }
 )
 
@@ -607,6 +611,8 @@ def forecast_flags(
     width: float = float("nan"),
     span: float = 0.0,
     n_far: int = 0,
+    n_accel: int | None = None,
+    n_windows: int | None = None,
 ) -> tuple[str, ...]:
     """Why a row's forecast should not be read as a failure time.
 
@@ -619,6 +625,10 @@ def forecast_flags(
         span: Longest filter span, (m + max n_k)·Δ [T].
         n_far: Velocity windows whose forecast was dropped as beyond the
             horizon (:data:`HORIZON_SPANS`).
+        n_accel: Velocity windows still accelerating now (criterion 2 of
+            :func:`onset_criteria`: 1/v below its value one smoothing window
+            back), None = not checked.
+        n_windows: Velocity windows in all (with ``n_accel``).
 
     Returns:
         Flags, empty for a clean forecast. Blocking (:data:`BLOCKING_FLAGS`,
@@ -626,6 +636,11 @@ def forecast_flags(
         window has a falling 1/v line; ``far`` every forecast is beyond the
         horizon (a stale or false onset, or a 1/v line that barely falls);
         ``few_windows`` fewer than two windows forecast (no failure window);
+        ``stalled`` fewer than K − 1 windows still accelerating: a velocity
+        step has finished its ramp through the filters (review 2026-12-13,
+        second look: pulse rows 20 → 5 of 39, no cost on most published
+        run-ups); ``expired`` the forecast time is more than one filter span
+        behind (a "reached" that never ends);
         ``rising`` the time to failure grew over the last smoothing window,
         where a consistent forecast counts down (Leinauer et al. 2023,
         "Automatic onset of acceleration detection": a false onset shows as
@@ -640,11 +655,19 @@ def forecast_flags(
         return (FLAG_NO_ONSET,)
     if n_forecasts == 0 or not np.isfinite(ttf_mean):
         return (FLAG_FAR,) if n_far > 0 else (FLAG_NO_FIT,)
+    if n_far >= n_forecasts:
+        # half or more of the windows beyond the horizon: the rest is no
+        # consensus (Veslemannen: 45 d wrong with 3 of 5 dropped)
+        return (FLAG_FAR,)
     flags: list[str] = []
     if n_forecasts < 2:
         flags.append(FLAG_FEW_WINDOWS)
     if ttf_mean < 0:
         flags.append(FLAG_PAST)
+        if ttf_mean < -span:
+            flags.append(FLAG_EXPIRED)
+    if n_accel is not None and n_windows is not None and n_accel < n_windows - 1:
+        flags.append(FLAG_STALLED)
     if np.isfinite(ttf_before) and ttf_mean > ttf_before:
         flags.append(FLAG_RISING)
     if np.isfinite(width) and width > 2.0 * max(abs(ttf_mean), span):
@@ -679,6 +702,7 @@ class Forecast:
         lag_corrected: Whether ``tof`` has the lag removed.
         n_far: Windows per row whose forecast was dropped as beyond the
             horizon, shape (N,).
+        n_accel: Windows per row still accelerating (criterion 2), shape (N,).
         horizon: The horizon [T], :data:`HORIZON_SPANS` filter spans.
     """
 
@@ -702,6 +726,7 @@ class Forecast:
     lag_corrected: bool
     n_far: NDArray[np.int64]
     horizon: float
+    n_accel: NDArray[np.int64]
 
     def _row_flags(self, i: int) -> tuple[str, ...]:
         """:func:`forecast_flags` of row ``i`` (0 ≤ i < N)."""
@@ -717,6 +742,8 @@ class Forecast:
             width=float(self.ttf_high[i] - self.ttf_low[i]),
             span=(w.smooth + max(w.velocity)) * w.step,
             n_far=int(self.n_far[i]),
+            n_accel=int(self.n_accel[i]),
+            n_windows=len(w.velocity),
         )
 
     def flags(self, i: int = -1) -> tuple[str, ...]:
@@ -741,13 +768,14 @@ class Forecast:
     def state(self, i: int = -1) -> str:
         """Row ``i`` in one word, for a status line or a page.
 
-        ``no_onset``, ``no_fit``, ``far`` (those flags); ``not_usable``
+        ``no_onset``, ``no_fit``, ``far``, ``expired``, ``stalled`` (those
+        flags); ``not_usable``
         (``rising``, ``scattered`` or ``few_windows``); ``reached`` (the
         forecast failure time is past); ``provisional`` (``unconfirmed``);
         ``forecast`` (clean).
         """
         flags = self.flags(i)
-        for name in (FLAG_NO_ONSET, FLAG_NO_FIT, FLAG_FAR):
+        for name in (FLAG_NO_ONSET, FLAG_NO_FIT, FLAG_FAR, FLAG_EXPIRED, FLAG_STALLED):
             if name in flags:
                 return name
         if BLOCKING_FLAGS.intersection(flags):
@@ -757,6 +785,11 @@ class Forecast:
         if FLAG_UNCONFIRMED in flags:
             return "provisional"
         return "forecast"
+
+    def accelerating(self, i: int = -1) -> bool:
+        """Whether at least K − 1 velocity windows are still accelerating at
+        row ``i`` (criterion 2): the wording of a page without failure times."""
+        return int(self.n_accel[i % self.t.size]) >= len(self.windows.velocity) - 1
 
     def record(self, i: int = -1) -> dict[str, Any]:
         """Row ``i`` as plain Python values (JSON-ready; NaN → None).
@@ -796,6 +829,8 @@ class Forecast:
             "ttf_low": _num(self.ttf_low[i]),
             "ttf_high": _num(self.ttf_high[i]),
             "n_far": int(self.n_far[i]),
+            "n_accel": int(self.n_accel[i]),
+            "accelerating": self.accelerating(i),
             "horizon": _num(self.horizon),
             "flags": list(flags),
             "state": self.state(i),
@@ -867,10 +902,18 @@ def forecast(
             tof[:, k], a[:, k], b[:, k] = failure_time_fit(tv, inverse[:, k], onset)
         if lag_correct:
             tof = tof - lag
-        if declared is not None:
-            tof[:declared] = np.nan
-            a[:declared] = np.nan
-            b[:declared] = np.nan
+        # rows before the onset is known: before the declaration, or (an
+        # onset by hand) its first m rows, so no fit rests on two points
+        known = declared if declared is not None else min(onset + m, tv.size)
+        tof[:known] = np.nan
+        a[:known] = np.nan
+        b[:known] = np.nan
+    n_accel = np.zeros(tv.size, dtype=np.int64)
+    if tv.size > m:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            now, then = velocity[m:], velocity[:-m]
+            falls = (1.0 / now < 1.0 / then) & (now > 0) & (then > 0)
+        n_accel[m:] = falls.sum(axis=1)
     horizon = HORIZON_SPANS * (m + max(lengths)) * windows.step
     with np.errstate(invalid="ignore"):
         beyond = (tof - tv[:, None]) > horizon
@@ -899,6 +942,7 @@ def forecast(
         lag_corrected=lag_correct,
         n_far=n_far,
         horizon=horizon,
+        n_accel=n_accel,
     )
 
 
