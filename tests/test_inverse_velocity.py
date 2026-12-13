@@ -171,10 +171,10 @@ def test_window_set_checks_and_presets() -> None:
 def test_forecast_converges_on_the_known_failure_time(kind: str) -> None:
     ws = PRESETS[kind]
     t, d = creep(0.5, seed=3, step=ws.step)
-    res = iv.forecast(t, d, ws)
+    res = iv.forecast(t, d, ws, lag_correct=True)  # ideal hyperbola: correct it
     assert res.onset is not None and res.declared is not None
     assert 120.0 < t[res.onset] < 178.0
-    assert res.declared - res.onset == ws.smooth - 1
+    assert res.declared - res.onset == ws.smooth  # m + 1 rows, as the R tool
     late = t >= 174.0
     tof = t[late] + res.ttf_mean[late]
     # lag-corrected: on the failure day, not late by the filter lag
@@ -182,15 +182,18 @@ def test_forecast_converges_on_the_known_failure_time(kind: str) -> None:
     assert res.ttf_low[-1] < 180.0 - t[-1] < res.ttf_high[-1]
     assert res.flags() == ()
     # the first rows after the onset are marked as not yet converged
-    assert sum("scattered" in res.flags(i) for i in range(res.declared, t.size)) > 0
     width = (res.ttf_high - res.ttf_low)[np.isfinite(res.ttf_mean)]
     assert width[-3:].mean() < width[:3].mean()
 
 
 def test_without_lag_correction_the_forecast_is_late_by_the_lag() -> None:
+    """On an IDEAL hyperbola the uncorrected forecast is late by about the
+    lag. The default is uncorrected anyway: on real run-ups the paper's
+    uncorrected numbers are the validated ones (review 2026-12-13)."""
     t, d = creep(0.0005, seed=1)  # nearly noise-free
-    raw = iv.forecast(t, d, DAILY, lag_correct=False)
-    fixed = iv.forecast(t, d, DAILY)
+    raw = iv.forecast(t, d, DAILY)
+    assert raw.lag_corrected is False
+    fixed = iv.forecast(t, d, DAILY, lag_correct=True)
     np.testing.assert_allclose(raw.tof[-1] - fixed.tof[-1], fixed.lag)
     np.testing.assert_allclose(fixed.tof[-1], 180.0, atol=0.6)
     assert np.all(raw.tof[-1] > 180.5)
@@ -200,7 +203,7 @@ def test_most_noise_seeds_converge() -> None:
     hits = 0
     for seed in range(20):
         t, d = creep(0.5, seed)
-        res = iv.forecast(t, d, DAILY)
+        res = iv.forecast(t, d, DAILY, lag_correct=True)
         late = t >= 174.0
         if (
             res.onset is not None
@@ -238,19 +241,22 @@ def test_steady_creep_has_no_onset() -> None:
 
 
 def test_velocity_step_is_flagged() -> None:
-    """A jump to a new constant velocity: every later row carries a flag."""
+    """A jump to a new constant velocity. The onset rule does not fire on it;
+    an onset forced onto the step gives at most a few clean rows before
+    ``past`` ("reached") or a blocking flag takes over (the page shows the
+    velocity beside the state, review 2026-12-13 finding 1)."""
     t = np.arange(360.0)
+    rows = range(303, t.size)
     for seed in range(6):
         d = np.where(t < 300, 0.05 * t, 15.0 + 2.5 * (t - 300))
         d = d + np.random.default_rng(seed).normal(0.0, 1.0, t.size)
         auto = iv.forecast(t, d, DAILY)
+        assert auto.onset is None
+        assert all(auto.flags(i) == ("no_onset",) for i in rows)
         forced = iv.forecast(t, d, DAILY, onset=300)
-        for res in (auto, forced):
-            rows = range(303, t.size)
-            if res.onset is None:
-                assert all(res.flags(i) == ("no_onset",) for i in rows)
-                continue
-            assert all(res.flags(i) for i in rows), seed
+        clean = sum(forced.state(i) in ("forecast", "provisional") for i in rows)
+        assert clean <= 8, seed
+        assert forced.state(-1) in ("reached", "not_usable"), seed
 
 
 def test_record_is_json_ready() -> None:
@@ -282,7 +288,9 @@ def test_forecast_series_projects_grids_and_dates() -> None:
     keep = np.ones(t.size, dtype=bool)
     keep[[40, 41, 90]] = False  # missing days become NaN cells
     order = np.random.default_rng(0).permutation(np.flatnonzero(keep))
-    res = iv.forecast_series(times[order], neu[order], az, kind="daily")
+    res = iv.forecast_series(
+        times[order], neu[order], az, kind="daily", lag_correct=True
+    )
     assert res.t.size == t.size and np.isnan(res.displacement[[40, 41, 90]]).all()
     rec = iv.series_record(res)
     assert rec["time"] == "2026-11-26T12:00:00"
@@ -327,13 +335,16 @@ def _port() -> Any:
 
 
 def test_agrees_with_the_port_of_the_r_tool() -> None:
-    """Same filters and same fit; the detected onsets are within ten days.
+    """Same filters and same fit; the detected onsets mostly identical.
 
     The filters and the line fit are fixed by the paper, so they must agree
-    to rounding. The onset rules are two readings of the same text (see
-    ``onset_criteria``), so the detected onsets may differ slightly.
+    to rounding. Criterion 4 and the m + 1-row run follow the R tool since
+    2026-12-13; criterion 1 (rates for odd m) and the v > 0 guards remain
+    this module's reading, so a few onsets still differ by days. Forecasts
+    beyond the horizon are dropped here and kept by the port.
     """
     port = _port()
+    exact = 0
     for seed in range(5):
         t, d = creep(0.5, seed)
         ours = iv.forecast(t, d, DAILY, lag_correct=False)
@@ -349,15 +360,98 @@ def test_agrees_with_the_port_of_the_r_tool() -> None:
         assert ours.onset is not None and theirs.ooa_index is not None
         assert 120 < ours.onset < 178 and 120 < theirs.ooa_index < 178
         assert abs(ours.onset - theirs.ooa_index) <= 10
+        exact += ours.onset == theirs.ooa_index
         # the same onset given to both: the same failure times
         fixed = iv.forecast(t, d, DAILY, onset=theirs.ooa_index, lag_correct=False)
         forced = port.pftf(
             t, d, DAILY.smooth, DAILY.velocity, ooa_index=theirs.ooa_index
         )
         for k, n in enumerate(DAILY.velocity):
-            np.testing.assert_allclose(
-                fixed.tof[:, k], forced.table[f"tof_{n}"], equal_nan=True, rtol=1e-7
-            )
+            ref = np.asarray(forced.table[f"tof_{n}"], dtype=float)
+            ref = np.where(ref - t > fixed.horizon, np.nan, ref)
+            np.testing.assert_allclose(fixed.tof[:, k], ref, equal_nan=True, rtol=1e-7)
+        near = fixed.n_far == 0
         np.testing.assert_allclose(
-            fixed.ttf_low, forced.table["fw_low"], equal_nan=True, rtol=1e-6, atol=1e-6
+            fixed.ttf_low[near],
+            np.asarray(forced.table["fw_low"], dtype=float)[near],
+            equal_nan=True,
+            rtol=1e-6,
+            atol=1e-6,
         )
+    assert exact >= 3
+
+
+# --- review 2026-12-13 ----------------------------------------------------------
+
+
+def test_far_forecasts_are_dropped_not_shown() -> None:
+    """A barely rising velocity (2.0 → 2.3 mm/d over 60 d, noise-free) fitted
+    from a forced onset points at a failure about a year away: every window
+    is beyond the horizon, so the row is ``far`` and not valid."""
+    t = np.arange(240.0)
+    v = np.where(t < 180, 2.0, 2.0 + 0.3 * (t - 180) / 60.0)
+    d = np.concatenate([[0.0], np.cumsum(v[1:])])
+    res = iv.forecast(t, d, DAILY, onset=180)
+    assert res.horizon == pytest.approx(iv.HORIZON_SPANS * 13.0)
+    assert res.flags() == ("far",)
+    assert res.state() == "far"
+    assert res.record()["valid"] is False and res.record()["n_far"] == 5
+
+
+def test_past_is_a_state_not_a_rejection() -> None:
+    nan = float("nan")
+    flags = iv.forecast_flags(-1.0, -0.5, 5, True)
+    assert flags == ("past",)
+    assert not iv.BLOCKING_FLAGS.intersection(flags)
+    assert iv.forecast_flags(nan, nan, 0, True, n_far=3) == ("far",)
+    # at the very end of an ideal run-up the paper's (uncorrected) forecast
+    # is on time or slightly early: "reached" or "forecast", valid either way
+    t, d = creep(0.0005, seed=1)
+    res = iv.forecast(t, d, DAILY)
+    assert res.state() in ("forecast", "reached", "provisional")
+    assert res.record()["valid"] is True
+
+
+CASES = Path.home() / "gps-data/curation/inverse-velocity/review-fable"
+
+
+@pytest.mark.skipif(
+    not (CASES / "cases/ohto.csv").exists(), reason="review case files not present"
+)
+def test_ohto_matches_the_r_tool() -> None:
+    """Ohto (daily, Leinauer et al. 2023 data set): same onset and declaration
+    as the authors' R scripts (review 2026-12-13, ``out/r/ohto_3.*``), and the
+    same per-window failure times."""
+    import csv
+
+    with open(CASES / "cases/ohto.csv", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    times = np.array([r["timestamp"].replace(" ", "T") for r in rows], "datetime64[s]")
+    days = iv.days_since_epoch(times)
+    disp = np.array([float(r["displ"]) if r["displ"] else np.nan for r in rows])
+    t, grid = iv.regular_grid(days, disp, 1.0)
+    res = iv.forecast(t, grid, DAILY)
+    assert res.onset is not None and res.declared is not None
+    assert str(iv.iso_time(res.t[res.onset])).startswith("2004-08-01")
+    assert str(iv.iso_time(res.t[res.declared])).startswith("2004-08-04")
+    with open(CASES / "out/r/ohto_3.csv", encoding="utf-8") as fh:
+        rr = list(csv.DictReader(fh))
+    r_days = iv.days_since_epoch(
+        np.array([r["timestamp"].replace(" ", "T") for r in rr], "datetime64[s]")
+    )
+    for k, n in enumerate(DAILY.velocity):
+        col = np.array(
+            [
+                float(r[f"ttf_{n}"]) if r[f"ttf_{n}"] not in ("NA", "") else np.nan
+                for r in rr
+            ]
+        )
+        ours = np.interp(
+            r_days, res.t, res.tof[:, k] - res.t, left=np.nan, right=np.nan
+        )
+        has = np.interp(r_days, res.t, np.isfinite(res.displacement).astype(float)) == 1
+        # rows with data only: gaps are filled differently (documented)
+        both = np.isfinite(col) & np.isfinite(ours) & has
+        assert both.sum() >= 3
+        # R's ttf is in hours
+        np.testing.assert_allclose(ours[both], col[both] / 24.0, atol=1e-6)

@@ -17,6 +17,10 @@ paper, not from the authors' R tool (PFTF, doi:10.5281/zenodo.8010361,
 GPL/AGPL), and is not a port of it. Where the text leaves a detail open
 the choice made here is stated in the function that makes it. A line-by-
 line port of the R tool is kept outside this package as a cross-check.
+Since 2026-12-13 the onset rule follows the R tool's behaviour (criterion
+4 and the m + 1-row run, see :func:`onset_criteria`, :func:`find_onset`),
+so onsets match the published validation; the code is still this
+module's own.
 
 Derivation chain (one function each; ``t`` equally spaced, step Δ):
 
@@ -28,7 +32,8 @@ Derivation chain (one function each; ``t`` equally spaced, step Δ):
               four acceleration criteria hold for every k     onset_criteria,
                                                                find_onset
     u_k ≈ a + b·t on [onset, i]  →  t_f,k = −a/b  (b < 0)      failure_time_fit
-    t_f,k ← t_f,k − lag_k                                      filter_lag
+    t_f,k ← t_f,k − lag_k   (optional, off by default)         filter_lag
+    drop t_f,k − t beyond the horizon (2 filter spans)         HORIZON_SPANS
     forecast = mean_k t_f,k; window = [min − r/2, max + r/2],
                r = max − min                                   failure_window
 
@@ -72,6 +77,28 @@ FLAG_RISING = "rising"
 FLAG_FEW_WINDOWS = "few_windows"
 FLAG_SCATTERED = "scattered"
 FLAG_UNCONFIRMED = "unconfirmed"
+FLAG_FAR = "far"
+
+#: flags that make a row's number meaningless. ``past`` (the forecast time is
+#: reached: the method's normal end state, the paper's forecasts are −1 ± 4 d
+#: early) and ``unconfirmed`` (provisional) are states to show, not reasons
+#: to hide the number (review 2026-12-13, findings 1 and 6).
+BLOCKING_FLAGS = frozenset(
+    {
+        FLAG_NO_ONSET,
+        FLAG_NO_FIT,
+        FLAG_FAR,
+        FLAG_FEW_WINDOWS,
+        FLAG_RISING,
+        FLAG_SCATTERED,
+    }
+)
+
+#: a window's forecast further ahead than this many filter spans,
+#: (m + max n_k)·Δ, is dropped before the mean (flag ``far`` when all are).
+#: Catches a stale or false onset whose windows agree on a failure months
+#: away, and the slope ≈ 0 case (review 2026-12-13, finding 2).
+HORIZON_SPANS = 2.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -104,8 +131,11 @@ class WindowSet:
 #: ``8h`` keeps the daily durations (3 d; 2–10 d) on 8-hour sessions.
 #: ``rtk`` is for hourly medians: one day of smoothing (it averages out
 #: multipath, which repeats daily) and 1–7 day regressions, the lengths a
-#: few-mm coloured noise needs at a few mm/day. ``rtk-fast`` follows the
-#: paper's "failure near" branch and is only meaningful above ~10 mm/day.
+#: few-mm coloured noise needs at a few mm/day. ``rtk-fast`` is shorter
+#: (6 h; 6–48 h), only meaningful above ~10 mm/day. Both RTK sets are this
+#: module's own, NOT the paper's short sets (w_smooth 2/6/10 h, w_v 2–20 h,
+#: Suppl. Fig. 2a); at 4–7 mm hourly noise neither gives a usable forecast
+#: (review 2026-12-13, finding 7), so no RTK forecast is published.
 PRESETS: dict[str, WindowSet] = {
     "daily": WindowSet("daily", 1.0, 3, (2, 4, 6, 8, 10), "paper, shortest daily"),
     "daily-long": WindowSet(
@@ -351,7 +381,8 @@ def onset_criteria(smooth: ArrayLike, velocity: ArrayLike, m: int) -> BoolArray:
         1.  (d̄_i − d̄_{i−h}) / h  >  (d̄_{i−h} − d̄_{i−w}) / (w − h)
         2.  u_i < u_{i−w},  v_i > 0 and v_{i−w} > 0
         3.  M_i < M_{i−w}
-        4.  v_i > the 99 % quantile of the velocities before i
+        4.  u_i < q1_i, q1_i the 1 % quantile of the positive u up to and
+            including i, and v_i > 0 (a new record velocity)
 
     Args:
         smooth: d̄, shape (N,) [L].
@@ -367,9 +398,13 @@ def onset_criteria(smooth: ArrayLike, velocity: ArrayLike, m: int) -> BoolArray:
     *rates* so that an odd m does not favour either half (identical to the
     text for even m); criteria 2 and 4 need a positive velocity (a station
     moving backwards over the window is not accelerating towards failure);
-    the median of criterion 3 is over positive inverse velocities; the
-    quantile of criterion 4 is over the velocities strictly before i, the
-    text's "greater than 99 % of all velocities before".
+    the median of criterion 3 and the quantile of criterion 4 are over
+    positive inverse velocities, current value included. Criterion 4 is the
+    R tool's reading (``5_qntl.R``, ``6_OOA-detection_auto_2.R``:
+    ``iv[z] < q1[z]``), adopted 2026-12-13 after a review found the earlier
+    "v above the 99 % quantile of the velocities strictly before" moved the
+    onset by days on published cases (Agoyama, Preonzo). With fewer than
+    about 100 values it asks for a strict new record.
     """
     if m < 2:
         raise ValueError("m must be >= 2")
@@ -382,21 +417,22 @@ def onset_criteria(smooth: ArrayLike, velocity: ArrayLike, m: int) -> BoolArray:
     h = m // 2
     i = np.arange(m, n)
     u = inverse_velocity(v)
-    median = running_quantile(np.where(u > 0, u, np.nan), 0.5, include_current=True)
-    record = running_quantile(v, 0.99, include_current=False)
+    positive = np.where(u > 0, u, np.nan)
+    median = running_quantile(positive, 0.5, include_current=True)
+    q1 = running_quantile(positive, 0.01, include_current=True)
     with np.errstate(invalid="ignore"):
         late = (d[i] - d[i - h]) / h
         early = (d[i - h] - d[i - m]) / (m - h)
         out[i, 0] = late > early
         out[i, 1] = (u[i] < u[i - m]) & (v[i] > 0) & (v[i - m] > 0)
         out[i, 2] = median[i] < median[i - m]
-        out[i, 3] = (v[i] > record[i]) & (v[i] > 0)
+        out[i, 3] = (u[i] < q1[i]) & (v[i] > 0)
     return out
 
 
 def find_onset(criteria: Sequence[BoolArray], m: int) -> tuple[int, int] | None:
-    """The onset of acceleration: the first m samples in a row on which every
-    criterion of every velocity window holds.
+    """The onset of acceleration: the first m + 1 samples in a row on which
+    every criterion of every velocity window holds.
 
     Args:
         criteria: One (N, 4) array per velocity window (:func:`onset_criteria`).
@@ -404,11 +440,12 @@ def find_onset(criteria: Sequence[BoolArray], m: int) -> tuple[int, int] | None:
 
     Returns:
         ``(onset, declared)``: the first sample of that stretch and the
-        sample at which it is complete (declared = onset + m − 1), or None.
+        sample at which it is complete (declared = onset + m), or None.
 
     Reference: Leinauer et al. 2023, Methods, "Starting point definition"
     ("all criteria true over one complete smoothing window", the onset one
-    window before the current time).
+    window before the current time); the R tool checks rows z − m … z, i.e.
+    m + 1 rows, and sets the onset at z − m (``6_OOA-detection_auto_2.R``).
     """
     if not criteria:
         raise ValueError("no criteria given")
@@ -416,8 +453,8 @@ def find_onset(criteria: Sequence[BoolArray], m: int) -> tuple[int, int] | None:
     run = 0
     for i, flag in enumerate(ok):
         run = run + 1 if flag else 0
-        if run >= m:
-            return i - m + 1, i
+        if run >= m + 1:
+            return i - m, i
     return None
 
 
@@ -474,8 +511,12 @@ def filter_lag(smooth: int, velocity: int, step: float = 1.0) -> float:
 
         lag = ((m − 1)/2 + (n − 1)/2) · Δ
 
-    A symmetric window of m samples is centred (m − 1)/2 samples back. On a
-    straight 1/v trend the fitted failure time is late by exactly this.
+    A symmetric window of m samples is centred (m − 1)/2 samples back. On an
+    ideal hyperbola the fitted failure time is late by about this (a little
+    less, 0.03–0.5 d for the daily set). On real run-ups the curvature of
+    1/v offsets it: the uncorrected forecasts of the paper are −1 ± 4 d,
+    the corrected ones were 3–8 d early on nine published cases (review
+    2026-12-13), so :func:`forecast` does not correct by default.
 
     Args:
         smooth: m [samples].
@@ -565,6 +606,7 @@ def forecast_flags(
     onset_known: bool,
     width: float = float("nan"),
     span: float = 0.0,
+    n_far: int = 0,
 ) -> tuple[str, ...]:
     """Why a row's forecast should not be read as a failure time.
 
@@ -575,24 +617,29 @@ def forecast_flags(
         onset_known: An onset of acceleration was declared by this row.
         width: Width of the row's failure window [T] (NaN = not checked).
         span: Longest filter span, (m + max n_k)·Δ [T].
+        n_far: Velocity windows whose forecast was dropped as beyond the
+            horizon (:data:`HORIZON_SPANS`).
 
     Returns:
-        Flags, empty when the row is usable:
-        ``no_onset`` no onset yet; ``no_fit`` no window has a falling 1/v
-        line; ``few_windows`` fewer than two windows forecast (no failure
-        window); ``past`` the forecast failure time is already behind;
+        Flags, empty for a clean forecast. Blocking (:data:`BLOCKING_FLAGS`,
+        the number means nothing): ``no_onset`` no onset yet; ``no_fit`` no
+        window has a falling 1/v line; ``far`` every forecast is beyond the
+        horizon (a stale or false onset, or a 1/v line that barely falls);
+        ``few_windows`` fewer than two windows forecast (no failure window);
         ``rising`` the time to failure grew over the last smoothing window,
         where a consistent forecast counts down (Leinauer et al. 2023,
         "Automatic onset of acceleration detection": a false onset shows as
         increasing life expectancy); ``scattered`` the velocity windows
         disagree, width > 2·max(|ttf_mean|, span): the forecasts have not
         converged (the paper's first phase after an onset), or there is no
-        common 1/v trend to converge on.
+        common 1/v trend to converge on. Not blocking: ``past`` the forecast
+        failure time is reached (the method's normal end state; a velocity
+        step gives it too, so show the velocity beside it).
     """
     if not onset_known:
         return (FLAG_NO_ONSET,)
     if n_forecasts == 0 or not np.isfinite(ttf_mean):
-        return (FLAG_NO_FIT,)
+        return (FLAG_FAR,) if n_far > 0 else (FLAG_NO_FIT,)
     flags: list[str] = []
     if n_forecasts < 2:
         flags.append(FLAG_FEW_WINDOWS)
@@ -630,6 +677,9 @@ class Forecast:
         ttf_high: Failure window, upper end, shape (N,) [T].
         lag: Filter lag per window, shape (K,) [T].
         lag_corrected: Whether ``tof`` has the lag removed.
+        n_far: Windows per row whose forecast was dropped as beyond the
+            horizon, shape (N,).
+        horizon: The horizon [T], :data:`HORIZON_SPANS` filter spans.
     """
 
     t: FloatArray
@@ -650,6 +700,8 @@ class Forecast:
     ttf_high: FloatArray
     lag: FloatArray
     lag_corrected: bool
+    n_far: NDArray[np.int64]
+    horizon: float
 
     def _row_flags(self, i: int) -> tuple[str, ...]:
         """:func:`forecast_flags` of row ``i`` (0 ≤ i < N)."""
@@ -664,23 +716,47 @@ class Forecast:
             known,
             width=float(self.ttf_high[i] - self.ttf_low[i]),
             span=(w.smooth + max(w.velocity)) * w.step,
+            n_far=int(self.n_far[i]),
         )
 
     def flags(self, i: int = -1) -> tuple[str, ...]:
-        """Flags of row ``i``: :func:`forecast_flags`, and ``unconfirmed``
-        for a row that has none itself while one of the m − 1 rows before
-        it has. A forecast counts once it has held for one smoothing window
-        (the rule the onset itself is declared by); single clean rows turn
-        up by chance right after a step in velocity.
+        """Flags of row ``i``: :func:`forecast_flags`, plus ``unconfirmed``
+        for a row with no blocking flag while one of the m − 1 rows before
+        it has one. A forecast counts once it has held for one smoothing
+        window (the rule the onset itself is declared by); single clean rows
+        turn up by chance right after a step in velocity. ``unconfirmed`` is
+        "provisional", not blocking (review 2026-12-13, finding 6).
         """
         i = i % self.t.size
         own = self._row_flags(i)
-        if own:
+        if BLOCKING_FLAGS.intersection(own):
             return own
         first = max(i - self.windows.smooth + 1, 0)
-        if any(self._row_flags(j) for j in range(first, i)):
-            return (FLAG_UNCONFIRMED,)
-        return ()
+        if any(
+            BLOCKING_FLAGS.intersection(self._row_flags(j)) for j in range(first, i)
+        ):
+            return (*own, FLAG_UNCONFIRMED)
+        return own
+
+    def state(self, i: int = -1) -> str:
+        """Row ``i`` in one word, for a status line or a page.
+
+        ``no_onset``, ``no_fit``, ``far`` (those flags); ``not_usable``
+        (``rising``, ``scattered`` or ``few_windows``); ``reached`` (the
+        forecast failure time is past); ``provisional`` (``unconfirmed``);
+        ``forecast`` (clean).
+        """
+        flags = self.flags(i)
+        for name in (FLAG_NO_ONSET, FLAG_NO_FIT, FLAG_FAR):
+            if name in flags:
+                return name
+        if BLOCKING_FLAGS.intersection(flags):
+            return "not_usable"
+        if FLAG_PAST in flags:
+            return "reached"
+        if FLAG_UNCONFIRMED in flags:
+            return "provisional"
+        return "forecast"
 
     def record(self, i: int = -1) -> dict[str, Any]:
         """Row ``i`` as plain Python values (JSON-ready; NaN → None).
@@ -719,8 +795,11 @@ class Forecast:
             "ttf_mean": _num(self.ttf_mean[i]),
             "ttf_low": _num(self.ttf_low[i]),
             "ttf_high": _num(self.ttf_high[i]),
+            "n_far": int(self.n_far[i]),
+            "horizon": _num(self.horizon),
             "flags": list(flags),
-            "valid": not flags,
+            "state": self.state(i),
+            "valid": not BLOCKING_FLAGS.intersection(flags),
         }
 
 
@@ -736,7 +815,7 @@ def forecast(
     windows: WindowSet,
     *,
     onset: int | None = None,
-    lag_correct: bool = True,
+    lag_correct: bool = False,
 ) -> Forecast:
     """Run the chain of the module docstring on an equally spaced series.
 
@@ -748,7 +827,8 @@ def forecast(
         onset: Index of an onset set by hand (after a change of regime);
             None = detect it.
         lag_correct: Subtract :func:`filter_lag` from each window's failure
-            time.
+            time. Off by default: the paper's uncorrected numbers are the
+            validated ones (see :func:`filter_lag`).
 
     Returns:
         The :class:`Forecast`. Rows before the onset was declared carry no
@@ -791,6 +871,11 @@ def forecast(
             tof[:declared] = np.nan
             a[:declared] = np.nan
             b[:declared] = np.nan
+    horizon = HORIZON_SPANS * (m + max(lengths)) * windows.step
+    with np.errstate(invalid="ignore"):
+        beyond = (tof - tv[:, None]) > horizon
+    n_far = beyond.sum(axis=1).astype(np.int64)
+    tof = np.where(beyond, np.nan, tof)
     mean, low, high = failure_window(tof - tv[:, None])
     noise = difference_noise(d)
     return Forecast(
@@ -812,6 +897,8 @@ def forecast(
         ttf_high=high,
         lag=lag,
         lag_corrected=lag_correct,
+        n_far=n_far,
+        horizon=horizon,
     )
 
 
@@ -843,7 +930,7 @@ def forecast_series(
     kind: str | WindowSet = "daily",
     max_sigma: float | None = None,
     onset: np.datetime64 | None = None,
-    lag_correct: bool = True,
+    lag_correct: bool = False,
 ) -> Forecast:
     """Forecast for a GNSS series: project, grid, :func:`forecast`.
 
